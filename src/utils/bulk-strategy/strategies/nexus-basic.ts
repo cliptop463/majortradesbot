@@ -13,8 +13,8 @@ import type { BulkConfig, BulkStrategy, ContractSpec, SignalResult } from '../ty
  * - Digit extraction must be robust; the old String().slice(-1) method is inaccurate.
  */
 
-const MIN = 120;
-const BUFFER = 160;
+const MIN = 160;
+const BUFFER = 220;
 const valid = (x: number) => Number.isFinite(x) && x > 0;
 
 /**
