@@ -1140,7 +1140,7 @@ const actionDisabled =
                                     {[
                                         ...(base.strategyId === 'last-ticks-matches'
                                             ? []
-                                            : [['bulkSize', localize('Bulk size (1–10)']]]),
+                                            : [['bulkSize', localize('Bulk size (1–10)')]]),
                                         ['stake', localize('Stake per contract')],
                                         ['profitTarget', localize('Profit target')],
                                         ['maxLoss', localize('Max loss')],
