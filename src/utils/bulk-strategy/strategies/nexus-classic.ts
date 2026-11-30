@@ -3,7 +3,13 @@ import type { BulkConfig, BulkStrategy, ContractSpec, MarketTick, TradeIntent, S
 const MIN = 120;
 const BUFFER = 120;
 const valid = (x: number) => Number.isFinite(x) && x > 0;
-const digit = (x: number) => Number(String(Math.abs(x)).replace('.', '').slice(-1));
+/** Robust digit extraction. */
+const digit = (x: number): number => {
+    if (!Number.isFinite(x)) return -1;
+    const s = Math.abs(x).toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
+    const d = Number(s.replace(/\./g, '').slice(-1));
+    return Number.isInteger(d) && d >= 0 && d <= 9 ? d : -1;
+};
 const digits = (ticks: readonly number[]) => ticks.slice(-BUFFER).filter(valid).map(digit);
 const freq = (xs: readonly number[], d: number) => xs.length ? xs.filter(x => x === d).length / xs.length : 0;
 const result = (trade: boolean, score: number, reason: string): SignalResult => ({ trade, score, reason });

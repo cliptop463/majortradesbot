@@ -13,7 +13,43 @@ export const REVERSAL_PENALTY_PER_MOVE = 0.04;
 export const REVERSAL_DECAY_PER_TICK = 0.98;
 export const VOLATILITY_LIMITS = { minNormalizedMove: 0.000001, maxNormalizedMove: 0.02, maxRecentToBaselineRatio: 2.5, minRecentToBaselineRatio: 0.2 } as const;
 
-export type ScanStrategyId = 'tick-striker' | 'tick-striker-v4' | 'nexus-rise-fall' | 'nexus-even-odd';
+export type ScanStrategyId =
+    | 'tick-striker'
+    | 'tick-striker-v4'
+    | 'tick-striker-v4-directional'
+    | 'nexus-tick-striker'
+    | 'nexus-rise-fall'
+    | 'tick-direction'
+    | 'nexus-auto-switcher'
+    | 'nexus-even-odd'
+    | 'nexus-matches-differs'
+    | 'last-ticks-matches'
+    | 'nexus-digit-printer'
+    | 'nexus-over-under'
+    | 'nexus-over8-sniper'
+    | 'nexus-over2-under7'
+    | 'blueprint-recent-pattern'
+    | 'proanalyser-frequency'
+    | 'tactics-weighted-frequency';
+
+/** Map any bulk-strategy id onto a scanner family. Unknown ids fall back to directional. */
+export function resolveScanStrategy(strategyId: string): ScanStrategyId {
+    const known: ScanStrategyId[] = [
+        'tick-striker', 'tick-striker-v4', 'tick-striker-v4-directional', 'nexus-tick-striker',
+        'nexus-rise-fall', 'tick-direction', 'nexus-auto-switcher',
+        'nexus-even-odd',
+        'nexus-matches-differs', 'last-ticks-matches', 'nexus-digit-printer',
+        'nexus-over-under', 'nexus-over8-sniper', 'nexus-over2-under7',
+        'blueprint-recent-pattern', 'proanalyser-frequency', 'tactics-weighted-frequency',
+    ];
+    if ((known as string[]).includes(strategyId)) return strategyId as ScanStrategyId;
+    // Sensible family fallbacks by name prefix / keyword
+    if (strategyId.includes('tick-striker') || strategyId.includes('tick-high')) return 'tick-striker';
+    if (strategyId.includes('even') || strategyId.includes('odd')) return 'nexus-even-odd';
+    if (strategyId.includes('match') || strategyId.includes('differ') || strategyId.includes('digit')) return 'nexus-matches-differs';
+    if (strategyId.includes('over') || strategyId.includes('under')) return 'nexus-over-under';
+    return 'nexus-rise-fall';
+}
 export type ScanDirection = 'UP' | 'DOWN';
 export type ScanParity = 'EVEN' | 'ODD';
 export type VolatilityRegime = 'low' | 'suitable' | 'excessive' | 'unavailable';
@@ -58,7 +94,11 @@ export interface DirectionalMetrics {
 /** Existing rolling direction model: exact nonzero streaks, four nested windows and monotonic opposing-tick decay. */
 export function calculateDirectionalMetrics(prices: readonly number[]): DirectionalMetrics | null {
     if (prices.length < 61 || !prices.every(validQuote)) return null;
-    const returns = prices.slice(1).map((price, index) => Math.log(price / prices[index]));
+    const returns = prices.slice(1).map((price, index) => {
+        const prev = prices[index];
+        if (!validQuote(prev) || !validQuote(price) || prev <= 0) return 0;
+        return Math.log(price / prev);
+    });
     if (!returns.every(Number.isFinite)) return null;
     const signs = returns.map(Math.sign);
     const runLength = (sign: number) => { let n = 0; for (let i = signs.length - 1; i >= 0 && signs[i] === sign; i--) n++; return n; };
@@ -199,7 +239,11 @@ export function scoreMarket(symbol: string, strategy: ScanStrategyId, prices: re
             rejectionReason: candidate ? validation.status === 'validated' ? null : `Rankable; validation ${validation.status}.` : 'No usable parity candidate.' });
     }
 
-    const isTickHigh = strategy === 'tick-striker' || strategy === 'tick-striker-v4';
+    const isTickHigh =
+        strategy === 'tick-striker' ||
+        strategy === 'tick-striker-v4' ||
+        strategy === 'tick-striker-v4-directional' ||
+        strategy === 'nexus-tick-striker';
     const generated = validateChronologically(history.length, end => {
         if (isTickHigh) { const future = history.slice(end + 1, end + 6); return future.length === 5 ? (future[4] > Math.max(...future.slice(0, 4)) ? 1 : 0) : null; }
         const previousSign = Math.sign(Math.log(history[end] / history[end - 1]));
@@ -217,6 +261,150 @@ export function scoreMarket(symbol: string, strategy: ScanStrategyId, prices: re
             rejectionReason: candidate ? validation.status === 'validated' ? null : `Rankable; validation ${validation.status}.` : 'No usable TICKHIGH score.' });
     }
 
+
+    // ── Digit Matches / Differs family ──────────────────────────────────────
+    const isDigitMatch =
+        strategy === 'nexus-matches-differs' ||
+        strategy === 'last-ticks-matches' ||
+        strategy === 'nexus-digit-printer' ||
+        strategy === 'blueprint-recent-pattern' ||
+        strategy === 'proanalyser-frequency' ||
+        strategy === 'tactics-weighted-frequency';
+
+    if (isDigitMatch) {
+        if (!marketTicks || marketTicks.length < 120) {
+            return makeResult(symbol, strategy, {
+                ...common,
+                rejectionReason: 'Digit strategies need precision metadata (pip size) on every tick.',
+            });
+        }
+        const timeline = marketTicks.slice(-SCAN_HISTORY_SIZE);
+        const digitSeries: number[] = [];
+        for (const tick of timeline) {
+            const d = extractFinalDigit(tick);
+            if (d === null) {
+                return makeResult(symbol, strategy, {
+                    ...common,
+                    rejectionReason: 'Invalid digit extraction – check pip size consistency.',
+                });
+            }
+            digitSeries.push(d);
+        }
+        // Recency-weighted frequency of each digit
+        const halfLife = 45;
+        const weights = digitSeries.map((_, i) => Math.exp((-Math.LN2 * (digitSeries.length - 1 - i)) / halfLife));
+        const counts = Array(10).fill(0);
+        let totalW = 0;
+        digitSeries.forEach((d, i) => { counts[d] += weights[i]; totalW += weights[i]; });
+        const freq = counts.map((c: number) => (totalW > 0 ? c / totalW : 0.1));
+        let bestD = 0, bestP = freq[0], worstD = 0, worstP = freq[0];
+        for (let d = 1; d < 10; d++) {
+            if (freq[d] > bestP) { bestP = freq[d]; bestD = d; }
+            if (freq[d] < worstP) { worstP = freq[d]; worstD = d; }
+        }
+        const matchEdge = bestP - 0.1;
+        const differEdge = 0.1 - worstP;
+        const useMatch = matchEdge >= differEdge;
+        const edge = useMatch ? matchEdge : differEdge;
+        const barrier = useMatch ? bestD : worstD;
+        const contractType = useMatch ? 'DIGITMATCH' : 'DIGITDIFF';
+        // Soft walk-forward: does the preferred digit keep appearing in the OOS half?
+        const mid = Math.floor(digitSeries.length * 0.6);
+        const oos = digitSeries.slice(mid);
+        const oosHits = oos.filter(d => d === barrier).length;
+        const oosRate = oos.length ? oosHits / oos.length : null;
+        const baseline = 0.1;
+        const lift = oosRate !== null ? oosRate - baseline : null;
+        const score = clamp01(0.55 * Math.min(1, edge / 0.08) + 0.25 * (oosRate !== null ? clamp01(oosRate / 0.18) : 0.5) + 0.2 * (reliability(oos.length) ?? 0.5));
+        const validation: WalkForwardValidation = {
+            status: oos.length >= MIN_OOS_OBSERVATIONS && lift !== null && lift > 0 ? 'validated' : oos.length < MIN_OOS_OBSERVATIONS ? 'insufficient data' : 'no demonstrated out-of-sample edge',
+            trainSamples: mid, validationSamples: 0, outOfSampleSamples: oos.length,
+            baselineRate: baseline, validationRate: null, outOfSampleRate: oosRate, lift,
+            embargo: 0, trainTickEnd: mid, validationTickEnd: mid,
+        };
+        const components: ScoreComponents = {
+            continuationEvidence: oosRate, directionalEfficiency: null, reversalResistance: null,
+            multiWindowAgreement: null, volatilitySuitability: metrics.volatilityRegime === 'suitable' ? 1 : 0,
+            sampleReliability: reliability(oos.length), validationQuality: validation.status === 'validated' ? 1 : null,
+            contributions: {},
+        };
+        const candidate = score !== null && edge >= 0.025;
+        return makeResult(symbol, strategy, {
+            ...common, score, qualified: candidate,
+            contract: { contract_type: contractType, duration: 1, duration_unit: 't', barrier: String(barrier) },
+            direction: null, validation, scoreComponents: components,
+            rejectionReason: candidate
+                ? validation.status === 'validated' ? null : `Rankable; validation ${validation.status}.`
+                : `Digit edge too small (${(edge * 100).toFixed(1)} pp).`,
+        });
+    }
+
+    // ── Over / Under family ─────────────────────────────────────────────────
+    const isOverUnder =
+        strategy === 'nexus-over-under' ||
+        strategy === 'nexus-over8-sniper' ||
+        strategy === 'nexus-over2-under7';
+
+    if (isOverUnder) {
+        if (!marketTicks || marketTicks.length < 120) {
+            return makeResult(symbol, strategy, {
+                ...common,
+                rejectionReason: 'Over/Under strategies need precision metadata (pip size) on every tick.',
+            });
+        }
+        const timeline = marketTicks.slice(-SCAN_HISTORY_SIZE);
+        const digitSeries: number[] = [];
+        for (const tick of timeline) {
+            const d = extractFinalDigit(tick);
+            if (d === null) {
+                return makeResult(symbol, strategy, {
+                    ...common,
+                    rejectionReason: 'Invalid digit extraction – check pip size consistency.',
+                });
+            }
+            digitSeries.push(d);
+        }
+        const halfLife = 45;
+        const weights = digitSeries.map((_, i) => Math.exp((-Math.LN2 * (digitSeries.length - 1 - i)) / halfLife));
+        let overW = 0, totalW = 0;
+        digitSeries.forEach((d, i) => { totalW += weights[i]; if (d >= 5) overW += weights[i]; });
+        const overProb = totalW > 0 ? overW / totalW : 0.5;
+        const edge = Math.abs(overProb - 0.5);
+        const sideOver = overProb >= 0.5;
+        const mid = Math.floor(digitSeries.length * 0.6);
+        const oos = digitSeries.slice(mid);
+        const oosOver = oos.filter(d => d >= 5).length / Math.max(1, oos.length);
+        const oosRate = sideOver ? oosOver : 1 - oosOver;
+        const baseline = 0.5;
+        const lift = oosRate - baseline;
+        const score = clamp01(0.55 * Math.min(1, edge / 0.08) + 0.25 * clamp01(oosRate / 0.6) + 0.2 * (reliability(oos.length) ?? 0.5));
+        const validation: WalkForwardValidation = {
+            status: oos.length >= MIN_OOS_OBSERVATIONS && lift > 0 ? 'validated' : oos.length < MIN_OOS_OBSERVATIONS ? 'insufficient data' : 'no demonstrated out-of-sample edge',
+            trainSamples: mid, validationSamples: 0, outOfSampleSamples: oos.length,
+            baselineRate: baseline, validationRate: null, outOfSampleRate: oosRate, lift,
+            embargo: 0, trainTickEnd: mid, validationTickEnd: mid,
+        };
+        const components: ScoreComponents = {
+            continuationEvidence: oosRate, directionalEfficiency: null, reversalResistance: null,
+            multiWindowAgreement: null, volatilitySuitability: metrics.volatilityRegime === 'suitable' ? 1 : 0,
+            sampleReliability: reliability(oos.length), validationQuality: validation.status === 'validated' ? 1 : null,
+            contributions: {},
+        };
+        const candidate = score !== null && edge >= 0.03;
+        const contract = sideOver
+            ? { contract_type: 'DIGITOVER' as const, duration: 1, duration_unit: 't' as const, barrier: '4' }
+            : { contract_type: 'DIGITUNDER' as const, duration: 1, duration_unit: 't' as const, barrier: '5' };
+        return makeResult(symbol, strategy, {
+            ...common, score, qualified: candidate, contract, direction: null, validation, scoreComponents: components,
+            rejectionReason: candidate
+                ? validation.status === 'validated' ? null : `Rankable; validation ${validation.status}.`
+                : `Over/Under edge too small (${(edge * 100).toFixed(1)} pp).`,
+        });
+    }
+
+    // ── Directional / Rise-Fall family (default) ─────────────────────────────
+    // covers: nexus-rise-fall, tick-direction, nexus-auto-switcher, and any fallback
+
     const trainUp = generated.partitions.train.filter(row => Math.sign(Math.log(history[row.featureEnd] / history[row.featureEnd - 1])) === 1).length;
     const trainDown = generated.partitions.train.filter(row => Math.sign(Math.log(history[row.featureEnd] / history[row.featureEnd - 1])) === -1).length;
     const direction: ScanDirection | null = metrics.currentUpStreak >= 5 ? 'UP' : metrics.currentDownStreak >= 5 ? 'DOWN' : null;
@@ -227,7 +415,21 @@ export function scoreMarket(symbol: string, strategy: ScanStrategyId, prices: re
     const validationRate = validationRows.length ? mean(validationRows.map(row => row.outcome)) : null;
     const oosRate = oosRows.length ? mean(oosRows.map(row => row.outcome)) : null;
     const lift = baseline !== null && oosRate !== null ? oosRate - baseline : null;
-    const validationStatus: ValidationStatus = trainRows.length < MIN_TRAIN_OBSERVATIONS || validationRows.length < MIN_VALIDATION_OBSERVATIONS || oosRows.length < MIN_OOS_OBSERVATIONS ? 'insufficient data' : validationRate! > baseline! && lift! > 0 ? 'validated' : 'no demonstrated out-of-sample edge';
+    const hasEnoughSamples =
+        trainRows.length >= MIN_TRAIN_OBSERVATIONS &&
+        validationRows.length >= MIN_VALIDATION_OBSERVATIONS &&
+        oosRows.length >= MIN_OOS_OBSERVATIONS;
+    const hasPositiveLift =
+        baseline !== null &&
+        validationRate !== null &&
+        lift !== null &&
+        validationRate > baseline &&
+        lift > 0;
+    const validationStatus: ValidationStatus = !hasEnoughSamples
+        ? 'insufficient data'
+        : hasPositiveLift
+          ? 'validated'
+          : 'no demonstrated out-of-sample edge';
     const directionalValidation = { ...validation, status: validationStatus, baselineRate: baseline, validationRate, outOfSampleRate: oosRate, lift,
         trainSamples: trainRows.length, validationSamples: validationRows.length, outOfSampleSamples: oosRows.length };
     const opposing = trainDirection === 'UP' ? metrics.currentDownStreak : metrics.currentUpStreak;

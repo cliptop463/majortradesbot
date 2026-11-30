@@ -8,7 +8,7 @@ import { toCsv } from '@/utils/bulk-strategy/csv';
 import { createDerivApi, getAccountContext } from '@/utils/bulk-strategy/deriv-api';
 import { BulkEngine } from '@/utils/bulk-strategy/engine';
 import { getStrategy, listStrategies } from '@/utils/bulk-strategy/strategies';
-import { bestQualifiedMarket, MIN_MARKET_SCORE, rankMarkets, scoreMarket, SCAN_HISTORY_SIZE } from '@/utils/bulk-strategy/market-scanner';
+import { bestQualifiedMarket, MIN_MARKET_SCORE, rankMarkets, scoreMarket, SCAN_HISTORY_SIZE, resolveScanStrategy } from '@/utils/bulk-strategy/market-scanner';
 import type { ScanStrategyId, MarketScanResult } from '@/utils/bulk-strategy/market-scanner';
 import type { AccountKind, BulkConfig, EngineStatus, RoundLog, Risk, RunMode, Summary } from '@/utils/bulk-strategy/types';
 import './bulk-strategy-modal.scss';
@@ -33,16 +33,10 @@ type NumberText = {
     maxSteps: string;
 };
 
-const SCANNER_STRATEGY_MAP: Record<string, ScanStrategyId> = {
-    'tick-striker': 'tick-striker',
-    'tick-striker-v4': 'tick-striker-v4',
-    'nexus-rise-fall': 'nexus-rise-fall',
-    'nexus-even-odd': 'nexus-even-odd',
-};
-
+/** Every bulk strategy can be scanned. resolveScanStrategy maps unknown ids onto a family. */
 export const scannerStrategyForUi = (
     strategyId: string
-): ScanStrategyId | null => SCANNER_STRATEGY_MAP[strategyId] ?? null;
+): ScanStrategyId => resolveScanStrategy(strategyId);
 
 const parse = (text: string) => text.trim() === '' ? NaN : Number(text);
 
@@ -263,12 +257,9 @@ const BulkStrategyModal: React.FC<Props> = ({
 
         if (isScanning || isActive || is_running) return;
 
+        // All strategies are supported via resolveScanStrategy family mapping.
         if (!scannerId) {
-            setScanMessage(
-                localize(
-                    'Market scanner does not support this strategy. Choose Tick Striker V3/V4, Nexus Rise/Fall, or Nexus Even/Odd.'
-                )
-            );
+            setScanMessage(localize('Could not resolve a scanner profile for this strategy.'));
             return;
         }
 
